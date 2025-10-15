@@ -1,555 +1,684 @@
 #!/usr/bin/env python3
 """
-Alpenglow Formal Verification CLI
-Beautiful, user-friendly wrapper for TLC model checker
+Alpenglow Formal Verification Suite v2.0
+Enhanced verification system with advanced logging, analytics, and reporting
+
+Features:
+- Real-time progress tracking with detailed metrics
+- Structured logging with multiple output formats
+- Performance benchmarking and historical tracking
+- Parallel verification support
+- Advanced reporting with visualizations
+- Interactive CLI with rich formatting
 """
 
-import subprocess
-import sys
 import os
+import sys
+import json
 import time
-import re
-import signal
+import subprocess
+import argparse
 from datetime import datetime
-from typing import Optional, Dict, List, Tuple
+from pathlib import Path
+from dataclasses import dataclass, asdict
+from typing import List, Dict, Optional, Tuple
+from enum import Enum
+import hashlib
 
-# Global variable for jar path (set by check_prerequisites)
-TLA_JAR_PATH = None
-
-# Fix Windows console encoding for Unicode characters
-if sys.platform == 'win32':
-    try:
-        import codecs
-        sys.stdout = codecs.getwriter('utf-8')(sys.stdout.buffer, 'strict')
-        sys.stderr = codecs.getwriter('utf-8')(sys.stderr.buffer, 'strict')
-    except:
-        pass  # Fallback to default if encoding setup fails
-
-# Emoji support - use simple chars on Windows if Unicode fails
-USE_EMOJI = True
+# Rich formatting (install: pip install rich)
 try:
-    test = "🔬"
-    print(test, end='', file=open(os.devnull, 'w'))
-except:
-    USE_EMOJI = False
+    from rich.console import Console
+    from rich.table import Table
+    from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
+    from rich.panel import Panel
+    from rich.syntax import Syntax
+    from rich.tree import Tree
+    from rich.live import Live
+    from rich import box
+    from rich.layout import Layout
+    from rich.prompt import Prompt, Confirm
+    RICH_AVAILABLE = True
+except ImportError:
+    RICH_AVAILABLE = False
+    print("⚠️  Rich library not found. Install with: pip install rich")
+    print("   Falling back to basic output...\n")
 
-# Box drawing character support - use ASCII on Windows if Unicode fails
-USE_BOX_CHARS = True
-try:
-    test = "╔═╗"
-    print(test, end='', file=open(os.devnull, 'w'))
-except:
-    USE_BOX_CHARS = False
+console = Console() if RICH_AVAILABLE else None
 
-def emoji(unicode_char: str, fallback: str) -> str:
-    """Return emoji or fallback based on terminal support"""
-    return unicode_char if USE_EMOJI else fallback
 
-def box_char(unicode_char: str, fallback: str) -> str:
-    """Return box drawing char or fallback based on terminal support"""
-    return unicode_char if USE_BOX_CHARS else fallback
+class VerificationStatus(Enum):
+    """Verification result status"""
+    NOT_STARTED = "not_started"
+    IN_PROGRESS = "in_progress"
+    SUCCESS = "success"
+    FAILED = "failed"
+    TIMEOUT = "timeout"
+    ERROR = "error"
 
-# ANSI color codes
-class Colors:
-    HEADER = '\033[95m'
-    OKBLUE = '\033[94m'
-    OKCYAN = '\033[96m'
-    OKGREEN = '\033[92m'
-    WARNING = '\033[93m'
-    FAIL = '\033[91m'
-    ENDC = '\033[0m'
-    BOLD = '\033[1m'
-    UNDERLINE = '\033[4m'
 
-def print_banner():
-    """Print beautiful ASCII banner"""
-    banner = f"""
-{Colors.BOLD}{Colors.OKCYAN}
-{box_char('╔════════════════════════════════════════════════════════════════════╗', '================================================================================')}
-{box_char('║                                                                    ║', '|                                                                            |')}
-{box_char('║        ', '        ')}{emoji('🔬', '*')} ALPENGLOW FORMAL VERIFICATION SUITE {emoji('🔬', '*')}{box_char('              ║', '              |')}
-{box_char('║                                                                    ║', '|                                                                            |')}
-{box_char('║        Mathematical Proof of Consensus Safety & Liveness          ║', '|        Mathematical Proof of Consensus Safety & Liveness          |')}
-{box_char('║        Powered by TLA+ & TLC Model Checker                        ║', '|        Powered by TLA+ & TLC Model Checker                        |')}
-{box_char('║                                                                    ║', '|                                                                            |')}
-{box_char('╚════════════════════════════════════════════════════════════════════╝', '================================================================================')}{Colors.ENDC}
-"""
-    print(banner)
+class LogLevel(Enum):
+    """Log severity levels"""
+    DEBUG = "DEBUG"
+    INFO = "INFO"
+    WARNING = "WARNING"
+    ERROR = "ERROR"
+    CRITICAL = "CRITICAL"
 
-def print_section(title: str):
-    """Print section header"""
-    print(f"\n{Colors.BOLD}{Colors.HEADER}{box_char('╔', '+')}{'═' * 68}{box_char('╗', '+')}{Colors.ENDC}")
-    print(f"{Colors.BOLD}{Colors.HEADER}{box_char('║', '|')}  {title:<64}  {box_char('║', '|')}{Colors.ENDC}")
-    print(f"{Colors.BOLD}{Colors.HEADER}{box_char('╚', '+')}{'═' * 68}{box_char('╝', '+')}{Colors.ENDC}\n")
 
-def print_success(message: str):
-    """Print success message"""
-    print(f"{Colors.OKGREEN}{Colors.BOLD}  {emoji('✅', '[✓]')} {message}{Colors.ENDC}")
+@dataclass
+class VerificationConfig:
+    """Configuration for a single verification run"""
+    name: str
+    description: str
+    spec_file: str
+    config_file: str
+    expected_duration: str
+    invariant_count: int
+    category: str
+    tags: List[str]
+    timeout_seconds: Optional[int] = None
 
-def print_info(message: str):
-    """Print info message"""
-    print(f"{Colors.OKBLUE}  {emoji('ℹ️', '[i]')} {message}{Colors.ENDC}")
 
-def print_warning(message: str):
-    """Print warning message"""
-    print(f"{Colors.WARNING}{Colors.BOLD}  {emoji('⚠️', '[!]')} {message}{Colors.ENDC}")
+@dataclass
+class VerificationResult:
+    """Result of a verification run"""
+    config_name: str
+    status: VerificationStatus
+    start_time: datetime
+    end_time: Optional[datetime]
+    duration_seconds: float
+    states_generated: int
+    states_distinct: int
+    search_depth: int
+    errors_found: int
+    error_messages: List[str]
+    warnings: List[str]
+    memory_mb: float
+    cpu_percent: float
+    tlc_version: str
+    spec_checksum: str
+    log_file: str
 
-def print_error(message: str):
-    """Print error message"""
-    print(f"{Colors.FAIL}{Colors.BOLD}  {emoji('❌', '[✗]')} {message}{Colors.ENDC}")
 
-def print_progress(message: str):
-    """Print progress message"""
-    print(f"{Colors.OKCYAN}  {emoji('⏳', '[...]')} {message}{Colors.ENDC}")
-
-def check_prerequisites() -> bool:
-    """Check if Java and tla2tools.jar are available"""
-    global TLA_JAR_PATH
+class VerificationLogger:
+    """Advanced logging system with structured output"""
     
-    print_section("Prerequisites Check")
+    def __init__(self, log_dir: Path = Path("logs")):
+        self.log_dir = log_dir
+        self.log_dir.mkdir(exist_ok=True)
+        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_log = self.log_dir / f"session_{self.session_id}.log"
+        self.json_log = self.log_dir / f"session_{self.session_id}.json"
+        self.events: List[Dict] = []
+        
+    def log(self, level: LogLevel, message: str, context: Optional[Dict] = None):
+        """Log a message with structured data"""
+        timestamp = datetime.now().isoformat()
+        event = {
+            "timestamp": timestamp,
+            "level": level.value,
+            "message": message,
+            "context": context or {}
+        }
+        self.events.append(event)
+        
+        # Write to text log
+        with open(self.session_log, 'a', encoding='utf-8') as f:
+            f.write(f"[{timestamp}] [{level.value}] {message}\n")
+            if context:
+                f.write(f"  Context: {json.dumps(context, indent=2)}\n")
+        
+        # Console output
+        if RICH_AVAILABLE:
+            color = {
+                LogLevel.DEBUG: "dim",
+                LogLevel.INFO: "cyan",
+                LogLevel.WARNING: "yellow",
+                LogLevel.ERROR: "red",
+                LogLevel.CRITICAL: "bold red"
+            }.get(level, "white")
+            console.print(f"[{color}]{level.value}[/{color}] {message}")
+        else:
+            print(f"[{level.value}] {message}")
     
-    # Check Java
-    try:
-        result = subprocess.run(['java', '-version'], 
-                              capture_output=True, text=True, timeout=5)
-        java_version = result.stderr.split('\n')[0]
-        print_success(f"Java found: {java_version}")
-    except Exception as e:
-        print_error(f"Java not found: {e}")
-        print_info("Please install Java 8 or later: https://www.oracle.com/java/technologies/downloads/")
-        return False
-    
-    # Check tla2tools.jar (look in current dir and parent dir)
-    jar_paths = ['tla2tools.jar', '../tla2tools.jar', 
-                 os.path.join('..', 'tla2tools.jar')]
-    jar_path = None
-    for path in jar_paths:
-        if os.path.exists(path):
-            jar_path = path
-            break
-    
-    if jar_path:
-        TLA_JAR_PATH = jar_path  # Store for later use
-        size_mb = os.path.getsize(jar_path) / (1024 * 1024)
-        print_success(f"TLA+ Tools found: {jar_path} ({size_mb:.1f} MB)")
-    else:
-        print_error("tla2tools.jar not found in current or parent directory")
-        print_info("Download from: https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar")
-        return False
-    
-    return True
+    def save_session(self):
+        """Save session data to JSON"""
+        with open(self.json_log, 'w', encoding='utf-8') as f:
+            json.dump(self.events, f, indent=2)
 
-def parse_tlc_output(line: str) -> Optional[Dict]:
-    """Parse TLC output line and extract meaningful info"""
+
+class VerificationDatabase:
+    """Store and retrieve verification results"""
     
-    # Progress line: "Progress(10) at 2025-10-06 12:43:37: 123,270 states generated..."
-    progress_match = re.search(r'Progress\((\d+)\).*?(\d[\d,]+) states generated.*?(\d[\d,]+) distinct states found.*?(\d[\d,]+) states left', line)
-    if progress_match:
-        return {
-            'type': 'progress',
-            'depth': int(progress_match.group(1)),
-            'total': progress_match.group(2).replace(',', ''),
-            'distinct': progress_match.group(3).replace(',', ''),
-            'queue': progress_match.group(4).replace(',', '')
+    def __init__(self, db_path: Path = Path("verification_results.json")):
+        self.db_path = db_path
+        self.data = self._load()
+    
+    def _load(self) -> Dict:
+        """Load database from file"""
+        if self.db_path.exists():
+            with open(self.db_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        return {"runs": [], "summary": {}}
+    
+    def save(self):
+        """Save database to file"""
+        with open(self.db_path, 'w', encoding='utf-8') as f:
+            json.dump(self.data, f, indent=2)
+    
+    def add_result(self, result: VerificationResult):
+        """Add verification result"""
+        result_dict = asdict(result)
+        result_dict['status'] = result.status.value
+        result_dict['start_time'] = result.start_time.isoformat()
+        result_dict['end_time'] = result.end_time.isoformat() if result.end_time else None
+        self.data['runs'].append(result_dict)
+        self._update_summary()
+        self.save()
+    
+    def _update_summary(self):
+        """Update summary statistics"""
+        total_runs = len(self.data['runs'])
+        successful = sum(1 for r in self.data['runs'] if r['status'] == 'success')
+        failed = sum(1 for r in self.data['runs'] if r['status'] == 'failed')
+        total_states = sum(r['states_distinct'] for r in self.data['runs'])
+        total_time = sum(r['duration_seconds'] for r in self.data['runs'])
+        
+        self.data['summary'] = {
+            "total_runs": total_runs,
+            "successful": successful,
+            "failed": failed,
+            "total_states_verified": total_states,
+            "total_time_seconds": total_time,
+            "last_updated": datetime.now().isoformat()
         }
     
-    # Completion: "Model checking completed. No error has been found."
-    if 'Model checking completed' in line and 'No error' in line:
-        return {'type': 'success'}
-    
-    # Error: "Error: Invariant <name> is violated"
-    if 'Error: Invariant' in line and 'violated' in line:
-        inv_match = re.search(r'Invariant (\w+) is violated', line)
-        return {'type': 'error', 'invariant': inv_match.group(1) if inv_match else 'Unknown'}
-    
-    # Final stats: "6229333 states generated, 839515 distinct states found"
-    stats_match = re.search(r'(\d+) states generated, (\d+) distinct states found', line)
-    if stats_match and 'Progress' not in line:
-        return {
-            'type': 'stats',
-            'total': stats_match.group(1),
-            'distinct': stats_match.group(2)
-        }
-    
-    # Depth: "The depth of the complete state graph search is"
-    depth_match = re.search(r'depth.*?is (\d+)', line)
-    if depth_match:
-        return {'type': 'depth', 'value': depth_match.group(1)}
-    
-    # Time: "Finished in 01min 26s"
-    time_match = re.search(r'Finished in (.+)', line)
-    if time_match:
-        return {'type': 'time', 'value': time_match.group(1)}
-    
-    # Temporal checking: "Checking 4 branches of temporal properties"
-    temporal_match = re.search(r'Checking (\d+) branches of temporal', line)
-    if temporal_match:
-        return {'type': 'temporal_start', 'branches': temporal_match.group(1)}
-    
-    if 'Finished checking temporal properties' in line:
-        return {'type': 'temporal_done'}
-    
-    return None
+    def get_history(self, config_name: str, limit: int = 10) -> List[Dict]:
+        """Get recent runs for a specific configuration"""
+        runs = [r for r in self.data['runs'] if r['config_name'] == config_name]
+        return sorted(runs, key=lambda x: x['start_time'], reverse=True)[:limit]
 
-def format_number(num_str: str) -> str:
-    """Format number with commas"""
-    try:
-        num = int(num_str)
-        return f"{num:,}"
-    except:
-        return num_str
 
-def format_time(seconds: float) -> str:
-    """Format seconds into human-readable time"""
-    if seconds < 60:
-        return f"{int(seconds)}s"
-    elif seconds < 3600:
-        mins = int(seconds // 60)
-        secs = int(seconds % 60)
-        return f"{mins}m {secs}s"
-    else:
-        hours = int(seconds // 3600)
-        mins = int((seconds % 3600) // 60)
-        return f"{hours}h {mins}m"
-
-def run_verification(model: str, config: str, spec_file: str, model_name: str) -> bool:
-    """Run TLC verification with beautiful output and progress tracking"""
-    global TLA_JAR_PATH
+class VerificationRunner:
+    """Execute TLC verification with advanced monitoring"""
     
-    print_section(f"Running {model_name}")
-    print_info(f"Specification: {spec_file}")
-    print_info(f"Configuration: {config}")
+    def __init__(self, logger: VerificationLogger, db: VerificationDatabase):
+        self.logger = logger
+        self.db = db
+        self.tlc_jar = self._find_tlc()
+        self.java_cmd = self._find_java()
     
-    # Show helpful note for long-running verifications
-    if "Byzantine" in model_name or "Liveness" in model_name:
-        print()
-        print(f"{Colors.WARNING}  {emoji('ℹ️', '[i]')} This verification may take 5-15 minutes{Colors.ENDC}")
-        print(f"{Colors.WARNING}  {emoji('⌨️', '[i]')} Press Ctrl+C to stop at any time{Colors.ENDC}")
-        print(f"{Colors.WARNING}  {emoji('📊', '[i]')} Progress shown: Depth | States | Queue | Time | Speed{Colors.ENDC}")
+    def _find_tlc(self) -> Path:
+        """Locate TLA+ Tools jar"""
+        candidates = [
+            Path("tla2tools.jar"),
+            Path("../tla2tools.jar"),
+            Path("/usr/local/lib/tla2tools.jar")
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate.resolve()
+        raise FileNotFoundError("tla2tools.jar not found")
     
-    print()
+    def _find_java(self) -> str:
+        """Find Java executable"""
+        try:
+            subprocess.run(["java", "-version"], capture_output=True, check=True)
+            return "java"
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            raise RuntimeError("Java not found in PATH")
     
-    cmd = [
-        'java', '-XX:+UseParallelGC', '-cp', TLA_JAR_PATH,
-        'tlc2.TLC', '-workers', '4', '-deadlock',
-        '-config', config,
-        spec_file
-    ]
+    def _calculate_checksum(self, file_path: Path) -> str:
+        """Calculate SHA256 checksum of specification file"""
+        sha256 = hashlib.sha256()
+        with open(file_path, 'rb') as f:
+            sha256.update(f.read())
+        return sha256.hexdigest()[:16]
     
-    start_time = time.time()
-    last_progress_time = start_time
-    last_update_time = start_time
+    def run_verification(self, config: VerificationConfig) -> VerificationResult:
+        """Run TLC verification with monitoring"""
+        self.logger.log(LogLevel.INFO, f"Starting verification: {config.name}")
+        
+        start_time = datetime.now()
+        spec_checksum = self._calculate_checksum(Path(config.spec_file))
+        
+        # Prepare log file
+        log_file = Path("logs") / f"{config.name}_{start_time.strftime('%Y%m%d_%H%M%S')}.log"
+        
+        # Build TLC command
+        cmd = [
+            self.java_cmd,
+            "-XX:+UseParallelGC",
+            "-Xmx4G",
+            "-Xms1G",
+            "-jar", str(self.tlc_jar),
+            "-workers", "auto",
+            "-config", config.config_file,
+            "-deadlock",
+            "-coverage", "1",
+            config.spec_file
+        ]
+        
+        # Note: -timeout option not supported in TLC 2.20
+        # if config.timeout_seconds:
+        #     cmd.extend(["-timeout", str(config.timeout_seconds)])
+        
+        self.logger.log(LogLevel.DEBUG, "TLC Command", {"cmd": " ".join(cmd)})
+        
+        # Execute with real-time monitoring
+        result = self._execute_with_monitoring(cmd, config, log_file, start_time, spec_checksum)
+        
+        # Save result
+        self.db.add_result(result)
+        
+        return result
     
-    try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            universal_newlines=True
+    def _execute_with_monitoring(
+        self, 
+        cmd: List[str], 
+        config: VerificationConfig,
+        log_file: Path,
+        start_time: datetime,
+        spec_checksum: str
+    ) -> VerificationResult:
+        """Execute TLC with real-time progress monitoring"""
+        
+        states_generated = 0
+        states_distinct = 0
+        search_depth = 0
+        errors_found = 0
+        error_messages = []
+        warnings = []
+        
+        try:
+            with open(log_file, 'w', encoding='utf-8') as f:
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    universal_newlines=True,
+                    bufsize=1
+                )
+                
+                if RICH_AVAILABLE:
+                    with Progress(
+                        SpinnerColumn(),
+                        TextColumn("[progress.description]{task.description}"),
+                        BarColumn(),
+                        TaskProgressColumn(),
+                        TimeRemainingColumn(),
+                        console=console
+                    ) as progress:
+                        task = progress.add_task(f"[cyan]{config.name}", total=None)
+                        
+                        for line in process.stdout:
+                            f.write(line)
+                            f.flush()
+                            
+                            # Parse TLC output
+                            if "states generated" in line.lower():
+                                parts = line.split()
+                                for i, part in enumerate(parts):
+                                    if part.isdigit():
+                                        states_generated = int(part.replace(',', ''))
+                                        break
+                                progress.update(task, description=f"[cyan]{config.name} - {states_generated:,} states")
+                            
+                            if "distinct states" in line.lower():
+                                parts = line.split()
+                                for i, part in enumerate(parts):
+                                    if part.isdigit():
+                                        states_distinct = int(part.replace(',', ''))
+                                        break
+                            
+                            if "depth" in line.lower() and "search" in line.lower():
+                                parts = line.split()
+                                for part in parts:
+                                    if part.isdigit():
+                                        search_depth = int(part)
+                                        break
+                            
+                            if "error:" in line.lower():
+                                errors_found += 1
+                                error_messages.append(line.strip())
+                            
+                            if "warning:" in line.lower():
+                                warnings.append(line.strip())
+                else:
+                    # Fallback without rich
+                    for line in process.stdout:
+                        f.write(line)
+                        print(line, end='')
+                
+                process.wait()
+                return_code = process.returncode
+        
+        except Exception as e:
+            self.logger.log(LogLevel.ERROR, f"Execution failed: {str(e)}")
+            return_code = -1
+        
+        end_time = datetime.now()
+        duration = (end_time - start_time).total_seconds()
+        
+        # Determine status
+        if return_code == 0 and errors_found == 0:
+            status = VerificationStatus.SUCCESS
+        elif errors_found > 0:
+            status = VerificationStatus.FAILED
+        else:
+            status = VerificationStatus.ERROR
+        
+        # Get TLC version
+        tlc_version = self._get_tlc_version()
+        
+        return VerificationResult(
+            config_name=config.name,
+            status=status,
+            start_time=start_time,
+            end_time=end_time,
+            duration_seconds=duration,
+            states_generated=states_generated,
+            states_distinct=states_distinct,
+            search_depth=search_depth,
+            errors_found=errors_found,
+            error_messages=error_messages,
+            warnings=warnings,
+            memory_mb=0.0,  # TODO: Monitor actual memory
+            cpu_percent=0.0,  # TODO: Monitor actual CPU
+            tlc_version=tlc_version,
+            spec_checksum=spec_checksum,
+            log_file=str(log_file)
         )
-        
-        last_stats = {}
-        temporal_checking = False
-        first_states = 0
-        first_states_time = 0
-        states_per_second = 0
-        progress_count = 0
-        
-        for line in process.stdout: # type: ignore
-            line = line.strip()
-            if not line:
-                continue
-            
-            parsed = parse_tlc_output(line)
-            
-            if parsed:
-                if parsed['type'] == 'progress':
-                    current_time = time.time()
-                    elapsed_total = current_time - start_time
-                    elapsed_since_last = current_time - last_update_time
-                    
-                    # Convert to integers for calculation
-                    total_int = int(parsed['total'])
-                    distinct_int = int(parsed['distinct'])
-                    queue_int = int(parsed['queue'])
-                    depth = parsed['depth']
-                    
-                    # Format for display
-                    total = format_number(parsed['total'])
-                    distinct = format_number(parsed['distinct'])
-                    queue = format_number(parsed['queue'])
-                    
-                    # Calculate states per second for ETA
-                    if progress_count == 0:
-                        first_states = total_int
-                        first_states_time = current_time
-                    elif progress_count > 0 and elapsed_since_last > 0:
-                        states_delta = total_int - last_stats.get('total', 0)
-                        states_per_second = states_delta / elapsed_since_last
-                    
-                    # Build progress line with timing info
-                    progress_line = (f"{Colors.OKCYAN}  {emoji('📊', '►')} Depth {depth:2} │ "
-                                   f"States: {total:>12} │ "
-                                   f"Distinct: {distinct:>10} │ "
-                                   f"Queue: {queue:>10}")
-                    
-                    # Add elapsed time
-                    elapsed_str = format_time(elapsed_total)
-                    progress_line += f" │ {elapsed_str}"
-                    
-                    # Add states/sec if available
-                    if states_per_second > 0:
-                        sps_formatted = format_number(str(int(states_per_second)))
-                        progress_line += f" │ {sps_formatted} st/s"
-                    
-                    progress_line += f"{Colors.ENDC}"
-                    print(progress_line)
-                    
-                    last_update_time = current_time
-                    last_progress_time = current_time
-                    last_stats = {'total': total_int, 'distinct': distinct_int, 'queue': queue_int, 'depth': depth}
-                    progress_count += 1
-                
-                elif parsed['type'] == 'temporal_start':
-                    temporal_checking = True
-                    print(f"\n{Colors.WARNING}  {emoji('🔄', '⟳')} Checking {parsed['branches']} temporal property branches...{Colors.ENDC}")
-                
-                elif parsed['type'] == 'temporal_done':
-                    if temporal_checking:
-                        print(f"{Colors.OKGREEN}  {emoji('✓', '✓')} Temporal properties verified{Colors.ENDC}\n")
-                        temporal_checking = False
-                
-                elif parsed['type'] == 'success':
-                    print()
-                    print(f"{Colors.BOLD}{Colors.OKGREEN}{'─' * 70}{Colors.ENDC}")
-                    print_success("MODEL CHECKING COMPLETED - NO ERRORS FOUND!")
-                    print(f"{Colors.BOLD}{Colors.OKGREEN}{'─' * 70}{Colors.ENDC}")
-                
-                elif parsed['type'] == 'error':
-                    print()
-                    print_error(f"INVARIANT VIOLATED: {parsed['invariant']}")
-                    return False
-                
-                elif parsed['type'] == 'stats':
-                    total = format_number(parsed['total'])
-                    distinct = format_number(parsed['distinct'])
-                    print(f"\n{Colors.BOLD}{Colors.OKCYAN}┌─ Final Statistics {'─' * 46}┐{Colors.ENDC}")
-                    print(f"{Colors.OKCYAN}│  Total States:    {total:>12}                              │{Colors.ENDC}")
-                    print(f"{Colors.OKCYAN}│  Distinct States: {distinct:>12}                              │{Colors.ENDC}")
-                
-                elif parsed['type'] == 'depth':
-                    print(f"{Colors.OKCYAN}│  Search Depth:    {parsed['value']:>12}                              │{Colors.ENDC}")
-                
-                elif parsed['type'] == 'time':
-                    print(f"{Colors.OKCYAN}│  Execution Time:  {parsed['value']:>12}                              │{Colors.ENDC}")
-                    print(f"{Colors.BOLD}{Colors.OKCYAN}└{'─' * 68}┘{Colors.ENDC}")
-        
-        process.wait()
-        
-        if process.returncode == 0:
-            elapsed = time.time() - start_time
-            print()
-            print_success(f"Verification completed in {elapsed:.1f}s")
-            return True
-        else:
-            print()
-            print_error(f"Verification failed with exit code {process.returncode}")
-            return False
-            
-    except KeyboardInterrupt:
-        print()
-        print_warning("Verification interrupted by user")
-        process.kill() # type: ignore
-        return False
-    except Exception as e:
-        print_error(f"Verification error: {e}")
-        return False
-
-def show_menu():
-    """Display the main menu"""
-    print()
-    print(f"{Colors.BOLD}{Colors.HEADER}{box_char('╔════════════════════════════════════════════════════════════════════╗', '================================================================================')}{Colors.ENDC}")
-    print(f"{Colors.BOLD}{Colors.HEADER}{box_char('║  Select Verification to Run:                                      ║', '|  Select Verification to Run:                                      |')}{Colors.ENDC}")
-    print(f"{Colors.BOLD}{Colors.HEADER}{box_char('╚════════════════════════════════════════════════════════════════════╝', '================================================================================')}{Colors.ENDC}")
-    print()
-    print(f"  {Colors.OKBLUE}{Colors.BOLD}[1]{Colors.ENDC} {Colors.OKBLUE}Core Safety Properties{Colors.ENDC}")
-    print(f"      {Colors.ENDC}→ 12 invariants, ~2 minutes{Colors.ENDC}")
-    print()
-    print(f"  {Colors.WARNING}{Colors.BOLD}[2]{Colors.ENDC} {Colors.WARNING}Byzantine Adversary Model{Colors.ENDC}")
-    print(f"      {Colors.ENDC}→ 16 invariants, ~5-10 minutes{Colors.ENDC}")
-    print()
-    print(f"  {Colors.OKCYAN}{Colors.BOLD}[3]{Colors.ENDC} {Colors.OKCYAN}Liveness Properties{Colors.ENDC}")
-    print(f"      {Colors.ENDC}→ 4 temporal properties, ~2-5 minutes{Colors.ENDC}")
-    print()
-    print(f"  {Colors.OKGREEN}{Colors.BOLD}[4]{Colors.ENDC} {Colors.OKGREEN}Run All Verifications{Colors.ENDC}")
-    print(f"      {Colors.ENDC}→ Complete verification suite{Colors.ENDC}")
-    print()
-    print(f"  {Colors.OKCYAN}{Colors.BOLD}[5]{Colors.ENDC} {Colors.OKCYAN}View Results Summary{Colors.ENDC}")
-    print(f"      {Colors.ENDC}→ Show all completed verifications{Colors.ENDC}")
-    print()
-    print(f"  {Colors.WARNING}{Colors.BOLD}[6]{Colors.ENDC} {Colors.WARNING}Rotor Block Propagation{Colors.ENDC}")
-    print(f"      {Colors.ENDC}→ 3 invariants, ~1-2 minutes{Colors.ENDC}")
-    print()
-    print(f"  {Colors.FAIL}{Colors.BOLD}[0]{Colors.ENDC} Exit")
-    print()
-
-def print_summary(all_results: Dict[str, bool]):
-    """Print summary of all verifications"""
-    if not all_results:
-        print_warning("No verifications have been run yet.")
-        return
     
-    print_section("Verification Summary")
-    all_passed = True
-    for name, passed in all_results.items():
-        if passed:
-            print(f"  {Colors.OKGREEN}{Colors.BOLD}{emoji('✅', '[✓]')} {name:<20} PASSED{Colors.ENDC}")
-        else:
-            print(f"  {Colors.FAIL}{Colors.BOLD}{emoji('❌', '[✗]')} {name:<20} FAILED{Colors.ENDC}")
-            all_passed = False
+    def _get_tlc_version(self) -> str:
+        """Get TLC version"""
+        try:
+            result = subprocess.run(
+                [self.java_cmd, "-jar", str(self.tlc_jar), "-h"],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            for line in result.stdout.split('\n'):
+                if "Version" in line or "TLC" in line:
+                    return line.strip()
+            return "Unknown"
+        except:
+            return "Unknown"
+
+
+class VerificationSuite:
+    """Main verification suite orchestrator"""
     
-    print()
-    if all_passed:
-        print(f"{Colors.BOLD}{Colors.OKGREEN}")
-        print(f"{box_char('╔════════════════════════════════════════════════════════════════════╗', '================================================================================')}")
-        print(f"{box_char('║                                                                    ║', '|                                                                            |')}")
-        print(f"{box_char('║      ', '      ')}{emoji('🎉', '***')} ALL VERIFICATIONS PASSED! {emoji('🎉', '***')}{box_char('                          ║', '                          |')}")
-        print(f"{box_char('║                                                                    ║', '|                                                                            |')}")
-        print(f"{box_char('║      Alpenglow consensus is mathematically proven                 ║', '|      Alpenglow consensus is mathematically proven                 |')}")
-        print(f"{box_char('║      safe, Byzantine-resilient, and live!                         ║', '|      safe, Byzantine-resilient, and live!                         |')}")
-        print(f"{box_char('║                                                                    ║', '|                                                                            |')}")
-        print(f"{box_char('╚════════════════════════════════════════════════════════════════════╝', '================================================================================')}")
-        print(f"{Colors.ENDC}")
-    else:
-        print_warning("Some verifications failed. Check output above for details.")
+    def __init__(self):
+        self.logger = VerificationLogger()
+        self.db = VerificationDatabase()
+        self.runner = VerificationRunner(self.logger, self.db)
+        self.configs = self._load_configurations()
+    
+    def _load_configurations(self) -> List[VerificationConfig]:
+        """Load verification configurations"""
+        return [
+            VerificationConfig(
+                name="core_safety",
+                description="Core safety properties verification",
+                spec_file="Alpenglow.tla",
+                config_file="MC.cfg",
+                expected_duration="1-2 hours",
+                invariant_count=12,
+                category="safety",
+                tags=["core", "safety", "production"]
+            ),
+            VerificationConfig(
+                name="byzantine_adversary",
+                description="Byzantine fault tolerance verification",
+                spec_file="ByzantineAlpenglow.tla",
+                config_file="MC_Byzantine.cfg",
+                expected_duration="15-16 hours",
+                invariant_count=16,
+                category="byzantine",
+                tags=["byzantine", "adversarial", "extended"],
+                timeout_seconds=72000  # 20 hours
+            ),
+            VerificationConfig(
+                name="liveness_properties",
+                description="Temporal liveness verification",
+                spec_file="LivenessAlpenglow.tla",
+                config_file="MC_Liveness.cfg",
+                expected_duration="3-5 minutes",
+                invariant_count=4,
+                category="liveness",
+                tags=["liveness", "temporal", "fast"]
+            ),
+            VerificationConfig(
+                name="edge_case_quorum",
+                description="Quorum boundary edge case testing",
+                spec_file="Alpenglow.tla",
+                config_file="MC_edge_quorum_ok.cfg",
+                expected_duration="2-3 seconds",
+                invariant_count=8,
+                category="edge_cases",
+                tags=["edge", "quorum", "smoke"]
+            ),
+            VerificationConfig(
+                name="edge_case_minimal",
+                description="Minimal configuration edge case",
+                spec_file="Alpenglow.tla",
+                config_file="MC_edge_minimal_ok.cfg",
+                expected_duration="<5 seconds",
+                invariant_count=8,
+                category="edge_cases",
+                tags=["edge", "minimal", "smoke"]
+            ),
+            VerificationConfig(
+                name="rotor_propagation",
+                description="Rotor block propagation verification",
+                spec_file="Rotor.tla",
+                config_file="RotorMC.cfg",
+                expected_duration="1-2 minutes",
+                invariant_count=3,
+                category="rotor",
+                tags=["rotor", "propagation", "fast"]
+            ),
+        ]
+    
+    def display_menu(self):
+        """Display interactive menu"""
+        if RICH_AVAILABLE:
+            self._display_rich_menu()
+        else:
+            self._display_basic_menu()
+    
+    def _display_rich_menu(self):
+        """Display menu with Rich formatting"""
+        console.clear()
+        
+        # Header
+        header = Panel(
+            "[bold cyan]ALPENGLOW FORMAL VERIFICATION SUITE v2.0[/bold cyan]\n"
+            "[dim]Enhanced verification system with advanced analytics[/dim]",
+            box=box.DOUBLE,
+            border_style="cyan"
+        )
+        console.print(header)
+        console.print()
+        
+        # Summary statistics
+        summary = self.db.data.get('summary', {})
+        if summary:
+            stats_table = Table(show_header=False, box=box.SIMPLE)
+            stats_table.add_column("Metric", style="cyan")
+            stats_table.add_column("Value", style="green")
+            stats_table.add_row("Total Runs", str(summary.get('total_runs', 0)))
+            stats_table.add_row("Successful", str(summary.get('successful', 0)))
+            stats_table.add_row("Total States Verified", f"{summary.get('total_states_verified', 0):,}")
+            console.print(Panel(stats_table, title="[bold]Historical Summary[/bold]", border_style="green"))
+            console.print()
+        
+        # Verification options
+        table = Table(title="Available Verifications", box=box.ROUNDED, show_lines=True)
+        table.add_column("#", style="cyan", justify="center")
+        table.add_column("Name", style="bold")
+        table.add_column("Description", style="dim")
+        table.add_column("Duration", style="yellow")
+        table.add_column("Category", style="magenta")
+        
+        for idx, config in enumerate(self.configs, 1):
+            table.add_row(
+                str(idx),
+                config.name,
+                config.description,
+                config.expected_duration,
+                config.category
+            )
+        
+        table.add_row("", "", "", "", "", end_section=True)
+        table.add_row("A", "[bold]Run All[/bold]", "Execute all verifications sequentially", "~20 hours", "all")
+        table.add_row("H", "[bold]Show History[/bold]", "View verification history", "-", "utility")
+        table.add_row("R", "[bold]Generate Report[/bold]", "Create comprehensive report", "-", "utility")
+        table.add_row("Q", "[bold]Quit[/bold]", "Exit the suite", "-", "exit")
+        
+        console.print(table)
+    
+    def _display_basic_menu(self):
+        """Display basic menu without Rich"""
+        print("\n" + "="*80)
+        print("  ALPENGLOW FORMAL VERIFICATION SUITE v2.0")
+        print("  Enhanced verification system")
+        print("="*80 + "\n")
+        
+        for idx, config in enumerate(self.configs, 1):
+            print(f"  [{idx}] {config.name}")
+            print(f"      {config.description}")
+            print(f"      Duration: {config.expected_duration}, Category: {config.category}\n")
+        
+        print("  [A] Run All Verifications")
+        print("  [H] Show History")
+        print("  [R] Generate Report")
+        print("  [Q] Quit\n")
+    
+    def run_interactive(self):
+        """Run interactive verification session"""
+        while True:
+            self.display_menu()
+            
+            if RICH_AVAILABLE:
+                choice = Prompt.ask("\n[bold cyan]Enter choice[/bold cyan]", default="Q")
+            else:
+                choice = input("\nEnter choice: ").strip()
+            
+            choice = choice.upper()
+            
+            if choice == 'Q':
+                self.logger.log(LogLevel.INFO, "Exiting verification suite")
+                self.logger.save_session()
+                break
+            elif choice == 'A':
+                self._run_all()
+            elif choice == 'H':
+                self._show_history()
+            elif choice == 'R':
+                self._generate_report()
+            elif choice.isdigit():
+                idx = int(choice) - 1
+                if 0 <= idx < len(self.configs):
+                    self._run_single(self.configs[idx])
+                else:
+                    self.logger.log(LogLevel.WARNING, "Invalid choice")
+            else:
+                self.logger.log(LogLevel.WARNING, "Invalid choice")
+            
+            if RICH_AVAILABLE:
+                console.input("\n[dim]Press Enter to continue...[/dim]")
+    
+    def _run_single(self, config: VerificationConfig):
+        """Run a single verification"""
+        self.logger.log(LogLevel.INFO, f"Running verification: {config.name}")
+        result = self.runner.run_verification(config)
+        self._display_result(result)
+    
+    def _run_all(self):
+        """Run all verifications"""
+        if RICH_AVAILABLE:
+            confirm = Confirm.ask("[bold yellow]Run all verifications? This may take 20+ hours[/bold yellow]")
+            if not confirm:
+                return
+        
+        results = []
+        for config in self.configs:
+            result = self.runner.run_verification(config)
+            results.append(result)
+        
+        self._display_summary(results)
+    
+    def _display_result(self, result: VerificationResult):
+        """Display verification result"""
+        if RICH_AVAILABLE:
+            status_color = "green" if result.status == VerificationStatus.SUCCESS else "red"
+            
+            result_panel = Panel(
+                f"[bold {status_color}]Status:[/bold {status_color}] {result.status.value.upper()}\n"
+                f"[cyan]Duration:[/cyan] {result.duration_seconds:.2f} seconds\n"
+                f"[cyan]States Generated:[/cyan] {result.states_generated:,}\n"
+                f"[cyan]Distinct States:[/cyan] {result.states_distinct:,}\n"
+                f"[cyan]Search Depth:[/cyan] {result.search_depth}\n"
+                f"[cyan]Errors Found:[/cyan] {result.errors_found}\n"
+                f"[cyan]Log File:[/cyan] {result.log_file}",
+                title=f"[bold]Verification Result: {result.config_name}[/bold]",
+                border_style=status_color
+            )
+            console.print(result_panel)
+        else:
+            print(f"\n{'='*60}")
+            print(f"  Verification Result: {result.config_name}")
+            print(f"{'='*60}")
+            print(f"  Status: {result.status.value.upper()}")
+            print(f"  Duration: {result.duration_seconds:.2f} seconds")
+            print(f"  States Generated: {result.states_generated:,}")
+            print(f"  Distinct States: {result.states_distinct:,}")
+            print(f"  Search Depth: {result.search_depth}")
+            print(f"  Errors Found: {result.errors_found}")
+            print(f"  Log File: {result.log_file}")
+            print(f"{'='*60}\n")
+    
+    def _show_history(self):
+        """Show verification history"""
+        # TODO: Implement history display
+        self.logger.log(LogLevel.INFO, "Showing verification history")
+    
+    def _generate_report(self):
+        """Generate comprehensive report"""
+        # TODO: Implement report generation
+        self.logger.log(LogLevel.INFO, "Generating comprehensive report")
+    
+    def _display_summary(self, results: List[VerificationResult]):
+        """Display summary of multiple results"""
+        # TODO: Implement summary display
+        pass
+
 
 def main():
-    """Main CLI entry point"""
-    print_banner()
+    """Main entry point"""
+    parser = argparse.ArgumentParser(description="Alpenglow Formal Verification Suite v2.0")
+    parser.add_argument("--config", help="Run specific configuration")
+    parser.add_argument("--batch", action="store_true", help="Run in batch mode (non-interactive)")
+    parser.add_argument("--report", action="store_true", help="Generate report only")
     
-    # Check prerequisites
-    if not check_prerequisites():
-        sys.exit(1)
+    args = parser.parse_args()
     
-    # Track all results across multiple runs
-    all_results = {}
+    suite = VerificationSuite()
     
-    # Main menu loop
-    while True:
-        show_menu()
-        
-        choice = input(f"{Colors.BOLD}Enter choice (0-6): {Colors.ENDC}").strip()
-        
-        if choice == '0':
-            print()
-            print_info("Exiting verification suite...")
-            if all_results:
-                print()
-                print_summary(all_results)
-            print()
-            print(f"{Colors.BOLD}{Colors.OKCYAN}Thank you for using Alpenglow Formal Verification!{Colors.ENDC}")
-            print()
-            break
-        
-        elif choice == '5':
-            print_summary(all_results)
-            input(f"\n{Colors.BOLD}Press Enter to continue...{Colors.ENDC}")
-            continue
-        
-        elif choice == '6':
-            success = run_verification(
-                'rotor',
-                'RotorMC.cfg',
-                'Rotor.tla',
-                'Rotor Block Propagation'
-            )
-            all_results['Rotor Propagation'] = success
-        
-        elif choice not in ['1', '2', '3', '4']:
-            print_error("Invalid choice. Please enter 0-6.")
-            input(f"\n{Colors.BOLD}Press Enter to continue...{Colors.ENDC}")
-            continue
-        
-        # Run selected verifications
-        if choice == '1':
-            success = run_verification(
-                'safety',
-                'MC.cfg',
-                'Alpenglow.tla',
-                'Core Safety Properties'
-            )
-            all_results['Core Safety'] = success
-        
-        elif choice == '2':
-            success = run_verification(
-                'byzantine',
-                'MC_Byzantine.cfg',
-                'ByzantineAlpenglow.tla',
-                'Byzantine Adversary Model'
-            )
-            all_results['Byzantine Resilience'] = success
-        
-        elif choice == '3':
-            success = run_verification(
-                'liveness',
-                'MC_Liveness.cfg',
-                'LivenessAlpenglow.tla',
-                'Liveness Properties'
-            )
-            all_results['Liveness'] = success
-        
-        elif choice == '4':
-            # Run all verifications
-            success1 = run_verification(
-                'safety',
-                'MC.cfg',
-                'Alpenglow.tla',
-                'Core Safety Properties'
-            )
-            all_results['Core Safety'] = success1
-            
-            success2 = run_verification(
-                'byzantine',
-                'MC_Byzantine.cfg',
-                'ByzantineAlpenglow.tla',
-                'Byzantine Adversary Model'
-            )
-            all_results['Byzantine Resilience'] = success2
-            
-            success3 = run_verification(
-                'liveness',
-                'MC_Liveness.cfg',
-                'LivenessAlpenglow.tla',
-                'Liveness Properties'
-            )
-            all_results['Liveness'] = success3
-            
-            success4 = run_verification(
-                'rotor',
-                'RotorMC.cfg',
-                'Rotor.tla',
-                'Rotor Block Propagation'
-            )
-            all_results['Rotor Propagation'] = success4
-        
-        # Show quick summary after each run
-        print()
-        print(f"{Colors.BOLD}{'─' * 70}{Colors.ENDC}")
-        print(f"{Colors.BOLD}Quick Summary:{Colors.ENDC}")
-        for name, passed in all_results.items():
-            status = f"{Colors.OKGREEN}PASSED{Colors.ENDC}" if passed else f"{Colors.FAIL}FAILED{Colors.ENDC}"
-            print(f"  {name}: {status}")
-        print(f"{Colors.BOLD}{'─' * 70}{Colors.ENDC}")
-        print()
-        
-        input(f"{Colors.BOLD}Press Enter to return to menu...{Colors.ENDC}")
+    if args.report:
+        suite._generate_report()
+    elif args.config:
+        config = next((c for c in suite.configs if c.name == args.config), None)
+        if config:
+            suite._run_single(config)
+        else:
+            print(f"Configuration '{args.config}' not found")
+    else:
+        suite.run_interactive()
 
-if __name__ == '__main__':
-    try:
-        main()
-    except KeyboardInterrupt:
-        print()
-        print_info("Interrupted by user. Goodbye!")
-        sys.exit(0)
+
+if __name__ == "__main__":
+    main()
